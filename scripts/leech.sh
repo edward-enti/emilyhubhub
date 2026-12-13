@@ -285,8 +285,14 @@ PYDEC
   : > "$WORK/combined.bin"
   for f in "$SEGDIR"/seg_*; do cat "$f" >> "$WORK/combined.bin"; done
   if [[ "$INIT" == "fmp4" ]]; then
-    mv "$WORK/combined.bin" "$WORK/video.mp4"
-    echo "[leech] fMP4 HLS: concatenated $(du -h "$WORK/video.mp4" | cut -f1)"
+    echo "[leech] fMP4 HLS: remuxing to standard seekable faststart MP4"
+    if ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -map 0 -c copy -movflags +faststart "$WORK/video.mp4"; then
+      rm -f "$WORK/combined.bin"
+      echo "[leech] fMP4 HLS: remuxed faststart MP4 $(du -h "$WORK/video.mp4" | cut -f1)"
+    else
+      mv "$WORK/combined.bin" "$WORK/video.mp4"
+      echo "[leech] fMP4 HLS: fallback raw concatenated $(du -h "$WORK/video.mp4" | cut -f1)"
+    fi
   else
     mv "$WORK/combined.bin" "$WORK/combined.ts"
     echo "[leech] TS HLS: remuxing locally"
