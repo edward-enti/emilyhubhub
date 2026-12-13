@@ -22,7 +22,8 @@ def main():
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "X-API-Key": os.environ.get("VPS_API_KEY", "")},
+            headers={"Content-Type": "application/json", "User-Agent": "TeleHub-Pipeline/1.0",
+        "X-API-Key": os.environ.get("VPS_API_KEY", "")},
         )
         urllib.request.urlopen(req, timeout=8)
     except Exception:
