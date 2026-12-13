@@ -236,7 +236,7 @@ jobs:
               headers={
                   "Content-Type": "application/json",
                   "User-Agent": "TeleHub-Pipeline/1.0",
-        "X-API-Key": os.environ.get("VPS_API_KEY", ""),
+                  "X-API-Key": os.environ.get("VPS_API_KEY", ""),
               },
           )
           try:
