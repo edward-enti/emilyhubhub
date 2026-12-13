@@ -124,7 +124,7 @@ for line in doc.splitlines():
 cands.sort(key=lambda x: -x[0])
 if cands:
     _, lang, uri = cands[0]
-    print(f"{lang}	{uri}")
+    print(f"{lang}\t{uri}")
 PYA
 )
     ALANG=$(printf "%s" "$AUDIO_INFO" | cut -f1)
@@ -334,8 +334,7 @@ for line in doc.splitlines():
 with open(sys.argv[3], "w") as f:
     for i, u in enumerate(segs):
         absu = u if u.startswith("http") else base + u
-        f.write(f"{i:08d}	{absu}
-")
+        f.write(f"{i:08d}\t{absu}\n")
 PYAS
     ANSEG=$(wc -l < "$WORK/aseglist.txt" | tr -d " ")
     echo "[leech] downloading $ANSEG audio segments"
@@ -343,8 +342,7 @@ PYAS
 import sys, subprocess, json, time, random
 from concurrent.futures import ThreadPoolExecutor
 seglist, segdir, ua, headers_json = sys.argv[1:5]
-entries = [tuple(l.rstrip("
-").split("	", 1)) for l in open(seglist) if l.strip()]
+entries = [tuple(l.rstrip("\n").split("\t", 1)) for l in open(seglist) if l.strip()]
 extra = []
 try:
     for k, v in json.loads(headers_json or "{}").items():
