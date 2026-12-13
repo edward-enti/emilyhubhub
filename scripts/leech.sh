@@ -200,6 +200,85 @@ if errors:
 print(f"[hls] all {len(entries)} segments downloaded")
 PYD
 
+  # decrypt AES-128 HLS segments if playlist uses #EXT-X-KEY:METHOD=AES-128
+  if grep -q "METHOD=AES-128" "$WORK/playlist.m3u8"; then
+    echo "[leech] AES-128 HLS detected: decrypting segments"
+    python3 - "$WORK/playlist.m3u8" "$URL" "$SEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYDEC' || { echo "[leech] AES-128 decrypt failed"; exit 9; }
+import sys, re, json, subprocess, os
+
+pl_path, base_url, segdir, ua, headers_json = sys.argv[1:6]
+doc = open(pl_path).read()
+base = base_url.rsplit("/", 1)[0] + "/"
+
+extra = []
+try:
+    for k, v in json.loads(headers_json or "{}").items():
+        if k.lower() == "user-agent":
+            continue
+        extra += ["-H", f"{k}: {v}"]
+except Exception:
+    pass
+
+def absu(u):
+    return u if u.startswith("http") else base + u
+
+key_cache = {}
+def fetch_key_hex(uri):
+    u = absu(uri)
+    if u not in key_cache:
+        cmd = ["curl", "-sS", "--fail", "--retry", "3", "-A", ua] + extra + [u]
+        kb = subprocess.check_output(cmd)
+        if len(kb) != 16:
+            raise RuntimeError(f"invalid AES-128 key length {len(kb)} from {u}")
+        key_cache[u] = kb.hex()
+    return key_cache[u]
+
+seq_m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", doc)
+media_seq = int(seq_m.group(1)) if seq_m else 0
+has_map = bool(re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc))
+
+cur_key_uri = None
+cur_iv_hex = None
+seg_idx = 1 if has_map else 0
+seq_num = media_seq
+decrypted = 0
+
+for raw in doc.splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    if line.startswith("#EXT-X-KEY:"):
+        attrs = line[len("#EXT-X-KEY:"):]
+        if "METHOD=NONE" in attrs:
+            cur_key_uri = None
+            cur_iv_hex = None
+        elif "METHOD=AES-128" in attrs:
+            um = re.search(r'URI="([^"]+)"', attrs)
+            cur_key_uri = um.group(1) if um else None
+            ivm = re.search(r"IV=0x([0-9a-fA-F]+)", attrs)
+            cur_iv_hex = ivm.group(1).zfill(32) if ivm else None
+        continue
+    if line.startswith("#"):
+        continue
+    if cur_key_uri:
+        key_hex = fetch_key_hex(cur_key_uri)
+        iv_hex = cur_iv_hex if cur_iv_hex else f"{seq_num:032x}"
+        seg_path = os.path.join(segdir, f"seg_{seg_idx:08d}")
+        tmp_path = seg_path + ".dec"
+        subprocess.check_call([
+            "openssl", "enc", "-d", "-aes-128-cbc",
+            "-K", key_hex, "-iv", iv_hex,
+            "-in", seg_path, "-out", tmp_path,
+        ])
+        os.replace(tmp_path, seg_path)
+        decrypted += 1
+    seg_idx += 1
+    seq_num += 1
+
+print(f"[hls] decrypted {decrypted} AES-128 segments", flush=True)
+PYDEC
+  fi
+
   # concatenate in order
   INIT=""
   grep -q "EXT-X-MAP" "$WORK/playlist.m3u8" && INIT="fmp4"
