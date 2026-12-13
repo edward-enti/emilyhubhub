@@ -102,7 +102,35 @@ if best and not best.startswith("http"):
 print(best or "")
 PYV
 )
+    AUDIO_INFO=$(python3 - "$WORK/playlist.m3u8" "$URL" <<'PYA'
+import sys, re
+doc = open(sys.argv[1]).read()
+base = sys.argv[2].rsplit("/", 1)[0] + "/"
+cands = []
+for line in doc.splitlines():
+    line = line.strip()
+    if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line:
+        um = re.search(r'URI="([^"]+)"', line)
+        if not um:
+            continue
+        uri = um.group(1)
+        if not uri.startswith("http"):
+            uri = base + uri
+        lm = re.search(r'LANGUAGE="([^"]+)"', line)
+        lang = (lm.group(1) if lm else "und").lower()
+        is_def = "DEFAULT=YES" in line
+        score = (100 if is_def else 0) + (50 if lang.startswith("en") else 40 if lang.startswith("vi") else 0)
+        cands.append((score, lang, uri))
+cands.sort(key=lambda x: -x[0])
+if cands:
+    _, lang, uri = cands[0]
+    print(f"{lang}	{uri}")
+PYA
+)
+    ALANG=$(printf "%s" "$AUDIO_INFO" | cut -f1)
+    AURL=$(printf "%s" "$AUDIO_INFO" | cut -f2-)
     echo "[leech] master playlist, variant: $VURL"
+    [[ -n "$AURL" ]] && echo "[leech] separate audio track ($ALANG): $AURL"
     curl "${curl_flags[@]}" -o "$WORK/playlist.m3u8" "$VURL"
   fi
   # build ordered segment list: EXT-X-MAP init first, then media segs
@@ -284,19 +312,89 @@ PYDEC
   grep -q "EXT-X-MAP" "$WORK/playlist.m3u8" && INIT="fmp4"
   : > "$WORK/combined.bin"
   for f in "$SEGDIR"/seg_*; do cat "$f" >> "$WORK/combined.bin"; done
+  # Download separate HLS audio track if master playlist declared #EXT-X-MEDIA:TYPE=AUDIO
+  HAS_SEP_AUDIO=0
+  if [[ -n "${AURL:-}" ]]; then
+    echo "[leech] downloading separate audio track ($ALANG)"
+    ASEGDIR="$WORK/asegs"
+    mkdir -p "$ASEGDIR"
+    curl "${curl_flags[@]}" -o "$WORK/audio.m3u8" "$AURL"
+    python3 - "$WORK/audio.m3u8" "$AURL" "$WORK/aseglist.txt" <<'PYAS'
+import sys, re
+doc = open(sys.argv[1]).read()
+base = sys.argv[2].rsplit("/", 1)[0] + "/"
+segs = []
+m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
+if m:
+    segs.append(m.group(1))
+for line in doc.splitlines():
+    line = line.strip()
+    if line and not line.startswith("#"):
+        segs.append(line)
+with open(sys.argv[3], "w") as f:
+    for i, u in enumerate(segs):
+        absu = u if u.startswith("http") else base + u
+        f.write(f"{i:08d}	{absu}
+")
+PYAS
+    ANSEG=$(wc -l < "$WORK/aseglist.txt" | tr -d " ")
+    echo "[leech] downloading $ANSEG audio segments"
+    python3 - "$WORK/aseglist.txt" "$ASEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYAD'
+import sys, subprocess, json, time, random
+from concurrent.futures import ThreadPoolExecutor
+seglist, segdir, ua, headers_json = sys.argv[1:5]
+entries = [tuple(l.rstrip("
+").split("	", 1)) for l in open(seglist) if l.strip()]
+extra = []
+try:
+    for k, v in json.loads(headers_json or "{}").items():
+        if k.lower() != "user-agent":
+            extra += ["-H", f"{k}: {v}"]
+except Exception:
+    pass
+def dl(entry):
+    idx, url = entry
+    out = f"{segdir}/seg_{idx}"
+    cmd = ["curl", "-sS", "--fail", "--retry", "3", "--retry-delay", "2", "--retry-all-errors", "-A", ua] + extra + ["-o", out, url]
+    for _ in range(5):
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode == 0:
+            return None
+        time.sleep(2 + random.random() * 2)
+    return f"audio seg {idx} failed"
+errs = [e for e in ThreadPoolExecutor(max_workers=6).map(dl, entries) if e]
+if errs:
+    print(f"[hls-audio] {len(errs)} segments failed", flush=True)
+    sys.exit(1)
+print(f"[hls-audio] all {len(entries)} audio segments downloaded", flush=True)
+PYAD
+    if [[ $? -eq 0 ]]; then
+      : > "$WORK/audio.bin"
+      for f in "$ASEGDIR"/seg_*; do cat "$f" >> "$WORK/audio.bin"; done
+      HAS_SEP_AUDIO=1
+      echo "[leech] audio concatenated $(du -h "$WORK/audio.bin" | cut -f1)"
+    fi
+    rm -rf "$ASEGDIR"
+  fi
+
   if [[ "$INIT" == "fmp4" ]]; then
     echo "[leech] fMP4 HLS: remuxing to standard seekable faststart MP4"
-    if ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -map 0 -c copy -movflags +faststart "$WORK/video.mp4"; then
-      rm -f "$WORK/combined.bin"
-      echo "[leech] fMP4 HLS: remuxed faststart MP4 $(du -h "$WORK/video.mp4" | cut -f1)"
+    if [[ "$HAS_SEP_AUDIO" == "1" ]]; then
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -movflags +faststart -metadata:s:a:0 language="${ALANG:-eng}" "$WORK/video.mp4" && rm -f "$WORK/combined.bin" "$WORK/audio.bin"
     else
-      mv "$WORK/combined.bin" "$WORK/video.mp4"
-      echo "[leech] fMP4 HLS: fallback raw concatenated $(du -h "$WORK/video.mp4" | cut -f1)"
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" && rm -f "$WORK/combined.bin"
     fi
+    [[ -f "$WORK/video.mp4" ]] || mv "$WORK/combined.bin" "$WORK/video.mp4"
+    echo "[leech] fMP4 HLS: ready $(du -h "$WORK/video.mp4" | cut -f1)"
   else
     mv "$WORK/combined.bin" "$WORK/combined.ts"
     echo "[leech] TS HLS: remuxing locally"
-    ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0 -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4" ||     ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0 -c copy -movflags +faststart "$WORK/video.mp4"
+    if [[ "$HAS_SEP_AUDIO" == "1" ]]; then
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -bsf:a aac_adtstoasc -movflags +faststart -metadata:s:a:0 language="${ALANG:-eng}" "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -movflags +faststart "$WORK/video.mp4"
+      rm -f "$WORK/audio.bin"
+    else
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0 -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0 -c copy -movflags +faststart "$WORK/video.mp4"
+    fi
   fi
   rm -rf "$SEGDIR"
 else
